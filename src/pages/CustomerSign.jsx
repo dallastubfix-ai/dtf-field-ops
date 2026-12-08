@@ -2,6 +2,7 @@ import { useEffect, useState, useRef } from 'react'
 import { useParams } from 'react-router-dom'
 import SignaturePad from '../components/SignaturePad'
 import { normalize as normalizeWarrantyYears } from '../lib/warranty'
+import { paymentTermsBody, PAYMENT_TERMS_PREFIX } from '../lib/paymentTerms'
 
 // Same Supabase URL variable src/lib/supabase.js uses. No login is involved.
 const SIGN_URL = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/customer-sign`
@@ -9,6 +10,7 @@ const REQUEST_TIMEOUT_MS = 15000
 const MAX_NAME_LENGTH = 100
 const NETWORK_MSG = "Couldn't connect. Check your signal and tap Try again."
 const SERVER_MSG = 'Something went wrong on our end. Tap Try again, or call (469) 592-0018.'
+const CHANGED_MSG = 'This invoice was updated after you opened this page. Please review it below and sign again.'
 
 // One call to the customer-sign function. Resolves to { status, data }; status
 // is 0 when the request never completed (offline, timeout, fetch failure).
@@ -41,6 +43,7 @@ export default function CustomerSign() {
   const [errorMsg, setErrorMsg] = useState('')
   const [submitFailed, setSubmitFailed] = useState(false)
   const [attempt, setAttempt] = useState(0)
+  const [notice, setNotice] = useState('')
   const padRef = useRef(null)
 
   // Retry a failed page load (the signing form is not on screen yet).
@@ -56,7 +59,8 @@ export default function CustomerSign() {
       if (cancelled) return
       if (code === 200 && data?.invoice) {
         setInvoice(data.invoice)
-        setCustName(data.customer_name || '')
+        // Keeps a name the customer already typed when the page reloads the invoice.
+        setCustName(n => n || data.customer_name || '')
         setStatus('ready')
       } else if (code === 404) setStatus('invalid')
       else if (code === 410) setStatus('expired')
@@ -85,9 +89,24 @@ export default function CustomerSign() {
     setErrorMsg('')
     setSubmitFailed(false)
 
-    const { status: code } = await callCustomerSign({ action: 'submit', token, name, signature })
+    // Sends back exactly the payment terms and service date this page showed, so
+    // the server can refuse the signature if either has changed since.
+    const { status: code } = await callCustomerSign({
+      action: 'submit', token, name, signature,
+      payment_terms: invoice?.payment_terms ?? null,
+      service_date: invoice?.service_date ?? null,
+    })
     // 409 means an earlier try already went through: same success screen.
     if (code === 200 || code === 409) { setStatus('done'); return }
+    // 412: the invoice changed after this page loaded. Nothing was saved; load the
+    // current invoice so the customer reviews it and signs again.
+    if (code === 412) {
+      setNotice(CHANGED_MSG)
+      setSubmitFailed(false)
+      setStatus('loading')
+      setAttempt(a => a + 1)
+      return
+    }
     if (code === 404) { setStatus('invalid'); return }
     if (code === 410) { setStatus('expired'); return }
     // Network or server trouble: stay on the form so the drawn signature
@@ -152,6 +171,9 @@ export default function CustomerSign() {
     </div>
   )
 
+  // null when the invoice has no payment terms (every older invoice): nothing extra shows.
+  const termsBody = invoice ? paymentTermsBody(invoice.payment_terms, { serviceDate: invoice.service_date }) : null
+
   return (
     <div className="min-h-screen bg-[#F3F4F6] flex flex-col">
       <header className="bg-[#1E40AF] px-4 py-4">
@@ -161,9 +183,16 @@ export default function CustomerSign() {
 
       <div className="flex-1 px-4 py-6 max-w-lg mx-auto w-full">
         <h2 className="text-base font-bold text-[#111827] mb-1">Please sign below</h2>
-        <p className="text-sm text-[#6B7280] mb-3">
-          By signing, you confirm the work has been completed and accepted.
-        </p>
+        {notice && (
+          <p role="alert" className="text-sm font-semibold text-[#92400E] bg-[#FEF3C7] border border-[#FCD34D] rounded-lg px-3 py-2 mb-3">
+            {notice}
+          </p>
+        )}
+        {!termsBody && (
+          <p className="text-sm text-[#6B7280] mb-3">
+            By signing, you confirm the work has been completed and accepted.
+          </p>
+        )}
 
         {invoice && (() => {
           const inv = invoice
@@ -227,6 +256,17 @@ export default function CustomerSign() {
             </div>
           )
         })()}
+
+        {termsBody && (
+          <>
+            <div className="bg-white border border-[#E5E7EB] border-l-4 border-l-[#1E40AF] rounded-lg px-3 py-3 mb-3 text-sm leading-relaxed text-[#111827]">
+              <span className="font-bold text-[#1E40AF]">{PAYMENT_TERMS_PREFIX}</span>{' '}{termsBody}
+            </div>
+            <p className="text-sm text-[#6B7280] mb-4">
+              By signing, you confirm the work has been completed and accepted, and you agree to the payment terms above.
+            </p>
+          </>
+        )}
 
         <div className="mb-4">
           <label className="text-xs font-semibold uppercase tracking-wide text-[#6B7280] block mb-1">

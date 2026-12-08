@@ -3,7 +3,7 @@ import { X } from 'lucide-react'
 import { supabase } from '../lib/supabase'
 import SignaturePad from './SignaturePad'
 
-export default function SignatureCapture({ invoiceId, technicianName, customerName, onComplete, onClose, onSendToCustomer, onTechnicianSigned, sigLinkState, initialStep = 'technician', existingTechnicianUrl = null }) {
+export default function SignatureCapture({ invoiceId, technicianName, customerName, onComplete, onClose, onSendToCustomer, onTechnicianSigned, sigLinkState, initialStep = 'technician', existingTechnicianUrl = null, hasPaymentTerms = false }) {
   const [step, setStep] = useState(initialStep)
   const [techDataURL, setTechDataURL] = useState(null)
   const [custName, setCustName] = useState(customerName || '')
@@ -184,7 +184,12 @@ export default function SignatureCapture({ invoiceId, technicianName, customerNa
         </div>
 
         <div className="flex items-center gap-3 shrink-0 mt-2">
-          <p className="flex-1 min-w-0 text-[var(--message-red)] text-xs">{error}</p>
+          {/* Customer step only: the terms notice shares this spot and gives way to an error. */}
+          {!error && step === 'customer' && !linkReady && hasPaymentTerms ? (
+            <p className="flex-1 min-w-0 text-[var(--text)] text-xs font-semibold">By signing, you agree to the payment terms on this invoice.</p>
+          ) : (
+            <p className="flex-1 min-w-0 text-[var(--message-red)] text-xs">{error}</p>
+          )}
           <button
             type="button"
             onClick={() => {

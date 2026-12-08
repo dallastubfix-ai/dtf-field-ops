@@ -7,7 +7,13 @@
 //
 // Actions (POST, JSON body):
 //   load   { action, token }                   -> invoice details for the page
-//   submit { action, token, name, signature }  -> store the signature, mark used
+//   submit { action, token, name, signature,
+//            payment_terms, service_date }     -> store the signature, mark used
+//
+// payment_terms and service_date on submit are the values the page showed. If
+// either no longer matches the invoice, the signature is refused with "changed"
+// (412) and the page reloads the current terms. An older cached page sends
+// neither; it may only sign an invoice that has no payment terms.
 //
 // The Authorization header is ignored. The storage path is built here from the
 // invoice id on the signature request, never taken from the caller.
@@ -35,14 +41,18 @@ type ErrorCode =
   | "expired"
   | "bad_request"
   | "too_large"
+  | "changed"
   | "server";
 
+// "changed" must not be 409: the signing page treats 409 on submit as an
+// earlier successful try.
 const ERROR_STATUS: Record<ErrorCode, number> = {
   invalid: 404,
   used: 409,
   expired: 410,
   bad_request: 400,
   too_large: 413,
+  changed: 412,
   server: 500,
 };
 
@@ -75,6 +85,7 @@ type InvoiceRow = {
   total: number | string | null;
   warranty_included: boolean | null;
   warranty_years: number | string | null;
+  payment_terms: string | null;
   customer_signature_url: string | null;
 };
 
@@ -182,7 +193,7 @@ async function checkToken(
   const { data: invoiceData, error: invoiceError } = await admin
     .from("invoices")
     .select(
-      "invoice_number, service_date, surface_type, surface_color, line_items, discount, total, warranty_included, warranty_years, customer_signature_url",
+      "invoice_number, service_date, surface_type, surface_color, line_items, discount, total, warranty_included, warranty_years, payment_terms, customer_signature_url",
     )
     .eq("id", request.invoice_id)
     .maybeSingle();
@@ -240,6 +251,7 @@ function handleLoad(
         total: invoice.total,
         warranty_included: invoice.warranty_included,
         warranty_years: invoice.warranty_years,
+        payment_terms: invoice.payment_terms,
       },
     },
     200,
@@ -294,19 +306,50 @@ function decodePng(value: unknown): Uint8Array | null {
   return bytes;
 }
 
+type ShownTerms = { payment_terms: string | null; service_date: string | null };
+
+// The payment terms and service date the page showed. null = an older page that
+// sends neither; "bad" = only one of them, or a value that is not text or null.
+function readShownTerms(body: Record<string, unknown>): ShownTerms | null | "bad" {
+  const hasTerms = Object.hasOwn(body, "payment_terms");
+  const hasDate = Object.hasOwn(body, "service_date");
+  if (!hasTerms && !hasDate) return null;
+  if (!hasTerms || !hasDate) return "bad";
+  const terms = body.payment_terms;
+  const date = body.service_date;
+  if (terms !== null && typeof terms !== "string") return "bad";
+  if (date !== null && typeof date !== "string") return "bad";
+  return { payment_terms: terms, service_date: date };
+}
+
 async function handleSubmit(
   admin: AdminClient,
   check: Extract<TokenCheck, { ok: true }>,
   body: Record<string, unknown>,
   cors: CorsHeaders,
 ): Promise<Response> {
-  const { request } = check;
+  const { request, invoice } = check;
   const invoiceId = request.invoice_id;
 
   const name = cleanName(body.name);
   if (name === null) return errorResponse("bad_request", cors);
   const png = decodePng(body.signature);
   if (png === null) return errorResponse("bad_request", cors);
+
+  // Checked before anything is stored: the customer must have seen the
+  // current payment terms and the service date their due date counts from.
+  const shown = readShownTerms(body);
+  if (shown === "bad") return errorResponse("bad_request", cors);
+  const currentTerms = invoice.payment_terms ?? null;
+  const currentServiceDate = invoice.service_date ?? null;
+  const termsChanged = shown === null
+    ? currentTerms !== null
+    : shown.payment_terms !== currentTerms ||
+      shown.service_date !== currentServiceDate;
+  if (termsChanged) {
+    console.error(`payment terms changed since the page loaded for invoice ${invoiceId}`);
+    return errorResponse("changed", cors);
+  }
 
   // The upload MUST come before the update: the webhook fires on the update
   // and needs the file to exist.

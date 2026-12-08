@@ -7,6 +7,10 @@ import { supabase } from '../lib/supabase'
 import db from '../lib/db'
 import { upsertLocal } from '../lib/sync'
 import { normalize as normalizeWarrantyYears, warrantyExpiry } from '../lib/warranty'
+import {
+  normalize as normalizePaymentTerms, DEFAULT_PAYMENT_TERMS, PAYMENT_TERMS, PAYMENT_TERMS_LABELS,
+  PAYMENT_TERMS_PREFIX, paymentTermsBody, serviceDateKey,
+} from '../lib/paymentTerms'
 import { formatEnum } from '../lib/formatEnum'
 import { getJobSurfaceText, buildInvoiceLines } from '../lib/fixtures'
 import { isSubcontract } from '../lib/jobLabel'
@@ -45,7 +49,9 @@ function updateContinuedNote(root) {
   if (!page || !bottom || !note) return
 
   root.classList.remove('has-page2')
-  if (root.querySelectorAll('.svc-tbl tbody tr').length <= MIN_LINES) return
+  // Up to 4 lines always fit on page 1 without payment terms, so those print exactly
+  // as before. With the terms block they are measured like longer invoices.
+  if (root.querySelectorAll('.svc-tbl tbody tr').length <= MIN_LINES && !root.querySelector('.inv-terms')) return
 
   root.style.cssText = `display:block;position:absolute;left:-10000px;top:0;visibility:hidden;width:${PRINT_WIDTH_PX}px`
   page.style.cssText = `width:${PRINT_WIDTH_PX}px;padding:0`
@@ -165,6 +171,8 @@ const INVOICE_PRINT_CSS = `
 .inv-print .wcb-lbl.r { color:var(--red); }
 .inv-print .wsub { font-size:6.5pt; color:var(--gray-txt); margin-top:2px; line-height:1.4; margin-left:16px; }
 .inv-print .wreason-lbl { font-size:7pt; font-weight:700; color:var(--red); margin-top:5px; }
+.inv-print .inv-terms { border:1px solid var(--gray-bd); border-left:3px solid var(--navy); border-radius:4px; padding:5px 8px; margin-bottom:7px; font-size:7pt; font-weight:500; line-height:1.35; color:var(--black); break-inside:avoid; page-break-inside:avoid; }
+.inv-print .terms-lbl { font-weight:800; color:var(--navy); letter-spacing:0.03em; }
 .inv-print .sig-row { display:grid; grid-template-columns:1fr 1fr; gap:16px; margin-bottom:7px; }
 .inv-print .sig-title { font-size:6.5pt; font-weight:700; text-transform:uppercase; letter-spacing:0.07em; color:var(--navy); margin-bottom:2px; }
 .inv-print .sig-line { border-bottom:1.5px solid var(--black); height:26px; margin-bottom:3px; }
@@ -267,6 +275,8 @@ export default function InvoiceBuilder() {
     notes1: '', notes2: '', notes3: '',
     warranty_included: true, warranty_no_reason: '',
     warranty_years: 2,
+    // New invoices only. Loading an existing invoice always replaces this (NULL = no terms).
+    payment_terms: DEFAULT_PAYMENT_TERMS,
     technician_signature_url: null,
     customer_signature_url: null,
     job_id: jobId ?? null,
@@ -286,6 +296,10 @@ export default function InvoiceBuilder() {
   // Warranty length as of the last load / successful save. Only a change from
   // this value is allowed to move an existing warranty's expiry date.
   const savedWarrantyYears = useRef(2)
+  // Payment terms and service date as of the last load / save. A change to either
+  // is refused once the server shows any signature.
+  const savedPaymentTerms = useRef(null)
+  const savedServiceDate = useRef(null)
   // Set once the server is found to hold a signature this page does not have.
   // From then on every save() on this page is refused, so unsaved edits are
   // never written onto a signed invoice. Reopening the invoice clears it.
@@ -346,10 +360,16 @@ export default function InvoiceBuilder() {
 
         const nlines = (existing.invoice_notes ?? '').split('\n')
         const { customer, appt } = await loadJobContext(existing.job_id)
+        const loadedServiceDate = existing.service_date
+          ?? (appt?.appointment_datetime ? format(new Date(appt.appointment_datetime), 'yyyy-MM-dd') : '')
+        // Set explicitly: an older saved copy has no payment_terms key at all, and
+        // the new-invoice default must never carry over onto an existing invoice.
+        const loadedPaymentTerms = normalizePaymentTerms(existing.payment_terms)
 
         setInv(v => ({
           ...v,
           ...existing,
+          payment_terms: loadedPaymentTerms,
           line_items: Array.isArray(existing.line_items) && existing.line_items.length ? existing.line_items : DEFAULT_ITEMS,
           payment_methods: existing.payment_methods ?? [],
           discount: String(existing.discount ?? '0'),
@@ -362,8 +382,7 @@ export default function InvoiceBuilder() {
           // Address comes from the appointment location first, customer profile second
           customer_address: appt?.location_address || customer?.address || '',
           customer_city:    customer?.city_state_zip || '',
-          service_date: existing.service_date
-            ?? (appt?.appointment_datetime ? format(new Date(appt.appointment_datetime), 'yyyy-MM-dd') : ''),
+          service_date: loadedServiceDate,
           job_id: existing.job_id ?? null,
           id: existing.id,
           created_at: existing.created_at,
@@ -372,6 +391,8 @@ export default function InvoiceBuilder() {
         }))
         setSaved(true)
         savedWarrantyYears.current = normalizeWarrantyYears(existing.warranty_years)
+        savedPaymentTerms.current = loadedPaymentTerms
+        savedServiceDate.current = loadedServiceDate || null
 
         // Check for completed remote customer signature
         const { data: sigReq } = await supabase
@@ -466,6 +487,11 @@ export default function InvoiceBuilder() {
 
   const isLocked = !!(inv.technician_signature_url && inv.customer_signature_url)
   const warrantyYears = normalizeWarrantyYears(inv.warranty_years)
+  // Payment terms and service date lock as soon as EITHER signature exists.
+  const anySigned = !!(inv.technician_signature_url || inv.customer_signature_url)
+  const paymentTerms = normalizePaymentTerms(inv.payment_terms)
+  const hasServiceDate = !!serviceDateKey(inv.service_date)
+  const printTermsBody = paymentTermsBody(paymentTerms, { serviceDate: inv.service_date, quote: printAsQuote })
 
   const togglePayment = (method) => {
     const methods = (inv.payment_methods ?? []).includes(method)
@@ -498,6 +524,9 @@ export default function InvoiceBuilder() {
     warranty_included: !!inv.warranty_included,
     warranty_excluded_reason: inv.warranty_included ? null : (inv.warranty_no_reason || null),
     warranty_years: normalizeWarrantyYears(inv.warranty_years),
+    // Never sent when there are no terms or any signature exists, so a save (Print
+    // and Print as Quote save too) can never put terms onto an old or signed invoice.
+    ...(paymentTerms && !anySigned ? { payment_terms: paymentTerms } : {}),
     // A save may add a signature but never send a blank one. A missing key
     // leaves the server's and this device's value untouched. Clearing is
     // done only by handleUnlock, with its own write.
@@ -610,7 +639,19 @@ export default function InvoiceBuilder() {
     })
     // Only a changed length on an invoice that already has a warranty moves its expiry.
     const lengthChanged = !!existingWarranty && warrantyYears !== savedWarrantyYears.current
+    // Only an existing invoice can already be signed on the server.
+    const termsChanged = !!inv.id && (
+      paymentTerms !== savedPaymentTerms.current ||
+      (inv.service_date || null) !== savedServiceDate.current
+    )
     try {
+      // Net 30 prints a due date counted from the service date.
+      if (paymentTerms === 'net_30' && !hasServiceDate && !anySigned) {
+        toastMs = 6000
+        setToast({ text: 'Add a service date to use Net 30, or switch to Due on completion. Nothing was saved.', kind: 'error' })
+        return false
+      }
+
       // Already found signed on the server during an earlier save on this page.
       if (signedWhileOpen.current) {
         toastMs = 6000
@@ -643,6 +684,24 @@ export default function InvoiceBuilder() {
         return false
       }
 
+      // Payment terms and service date: refused once EITHER signature exists.
+      if (termsChanged) {
+        const signed = server
+          ? !!(server.technician_signature_url || server.customer_signature_url)
+          : anySigned
+        if (signed) {
+          setInv(v => ({
+            ...v,
+            ...(server ?? {}),
+            payment_terms: savedPaymentTerms.current,
+            service_date: savedServiceDate.current ?? '',
+          }))
+          toastMs = 6000
+          setToast({ text: 'This invoice is already signed, so the payment terms and service date were not changed and nothing was saved.', kind: 'error' })
+          return false
+        }
+      }
+
       if (lengthChanged) {
         const signed = server
           ? !!(server.technician_signature_url && server.customer_signature_url)
@@ -657,6 +716,8 @@ export default function InvoiceBuilder() {
 
       // Local first so nothing is lost, even offline.
       await upsertLocal('invoices', { ...payload, _synced: !!navigator.onLine })
+      savedPaymentTerms.current = paymentTerms
+      savedServiceDate.current = inv.service_date || null
       const wasNew = !inv.id
       if (wasNew) setInv(v => ({ ...v, id: invoiceId }))
       setSaved(true)
@@ -933,7 +994,7 @@ export default function InvoiceBuilder() {
         <div className="glass-card space-y-3">
           <h3 className="ui-field-label">Service Details</h3>
           <div className="grid grid-cols-2 gap-3">
-            <Field label="Service Date"  value={inv.service_date}  onChange={v => set('service_date', v)}  type="date" disabled={isLocked} />
+            <Field label="Service Date"  value={inv.service_date}  onChange={v => set('service_date', v)}  type="date" disabled={anySigned} />
             <Field label="Technician"    value={inv.technician}    onChange={v => set('technician', v)} disabled={isLocked} />
             <Field label="Surface Type"  value={inv.surface_type}  onChange={v => set('surface_type', v)} disabled={isLocked} />
             <Field label="Surface Color" value={inv.surface_color} onChange={v => set('surface_color', v)} disabled={isLocked} />
@@ -1056,6 +1117,31 @@ export default function InvoiceBuilder() {
             <input value={inv.warranty_no_reason} onChange={e => set('warranty_no_reason', e.target.value)}
               placeholder="Reason warranty not included…" disabled={isLocked}
               className="ui-field ui-field-h w-full px-3" />
+          )}
+        </div>
+
+        <div className="glass-card space-y-3">
+          <h3 className="ui-field-label">Payment Terms</h3>
+          <div className="flex gap-2">
+            {PAYMENT_TERMS.map(t => {
+              const unavailable = t === 'net_30' && !hasServiceDate
+              return (
+                <button key={t} type="button" onClick={() => set('payment_terms', t)} disabled={anySigned || unavailable}
+                  aria-pressed={paymentTerms === t}
+                  className={`fx-option flex-1${anySigned ? ' pointer-events-none' : ''}${anySigned || unavailable ? ' opacity-60' : ''}`}>
+                  {PAYMENT_TERMS_LABELS[t]}
+                </button>
+              )
+            })}
+          </div>
+          {!anySigned && !hasServiceDate && (
+            <p className="note-warn">
+              <AlertCircle size={16} aria-hidden="true" />
+              <span>Add a service date to use Net 30.</span>
+            </p>
+          )}
+          {paymentTerms === null && (
+            <p className="text-xs text-[var(--text-secondary)]">No payment terms on this invoice.</p>
           )}
         </div>
 
@@ -1236,6 +1322,13 @@ export default function InvoiceBuilder() {
             </div>
           </div>
 
+          {/* PAYMENT TERMS: nothing at all when the invoice has none (every older invoice) */}
+          {printTermsBody && (
+            <div className="inv-terms">
+              <span className="terms-lbl">{PAYMENT_TERMS_PREFIX}</span>{' '}{printTermsBody}
+            </div>
+          )}
+
           {!printAsQuote && (
             <>
               {/* SIGNATURES */}
@@ -1384,6 +1477,7 @@ export default function InvoiceBuilder() {
           onTechnicianSigned={handleTechnicianSigned}
           existingTechnicianUrl={inv.technician_signature_url || null}
           sigLinkState={sigLinkState}
+          hasPaymentTerms={!!paymentTerms}
         />
       )}
     </div>
